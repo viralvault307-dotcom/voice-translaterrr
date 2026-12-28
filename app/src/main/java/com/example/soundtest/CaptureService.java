@@ -17,6 +17,8 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.TextView;
@@ -36,6 +38,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class CaptureService extends Service {
     static volatile String status = "Start dabayein";
@@ -45,6 +49,9 @@ public class CaptureService extends Service {
     private MediaProjection projection;
     private Translator translator;
     private TextView subtitle;
+    private TextToSpeech voice;
+    private volatile boolean voiceReady;
+    private final AtomicInteger waiting = new AtomicInteger();
 
     @Override
     public int onStartCommand(Intent intent, int flags, int id) {
@@ -67,6 +74,9 @@ public class CaptureService extends Service {
 
             String target = "en".equals(intent.getStringExtra("lang"))
                     ? TranslateLanguage.ENGLISH : TranslateLanguage.HINDI;
+            startVoice("en".equals(intent.getStringExtra("lang"))
+                    ? Locale.US : new Locale("hi", "IN"));
+
             translator = Translation.getClient(new TranslatorOptions.Builder()
                     .setSourceLanguage(TranslateLanguage.JAPANESE)
                     .setTargetLanguage(target)
@@ -149,9 +159,47 @@ public class CaptureService extends Service {
         main.post(() -> {
             if (!running) return;
             translator.translate(japanese)
-                    .addOnSuccessListener(this::show)
+                    .addOnSuccessListener(result -> {
+                        show(result);
+                        speak(result);
+                    })
                     .addOnFailureListener(e -> show("Error: " + e.getMessage()));
         });
+    }
+
+    private void startVoice(Locale locale) {
+        voice = new TextToSpeech(this, state -> {
+            if (state != TextToSpeech.SUCCESS || voice == null) return;
+            if (voice.setLanguage(locale) < 0) return;
+            // ASSISTANT usage capture nahi hota, isliye app apni hi aawaz dobara nahi sunta
+            voice.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            voice.setSpeechRate(1.2f);
+            voice.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                public void onStart(String id) { }
+                public void onDone(String id) { waiting.decrementAndGet(); }
+                public void onError(String id) { waiting.decrementAndGet(); }
+            });
+            voiceReady = true;
+        });
+    }
+
+    private void speak(String sentence) {
+        if (!running) return;
+        if (!voiceReady) {
+            show(sentence + "\n(Is bhasha ki voice phone mein nahi mili)");
+            return;
+        }
+        int mode = TextToSpeech.QUEUE_ADD;
+        if (waiting.get() >= 2) {
+            // peeche reh gaye to purani lines chhod do
+            mode = TextToSpeech.QUEUE_FLUSH;
+            waiting.set(0);
+        }
+        waiting.incrementAndGet();
+        voice.speak(sentence, mode, null, String.valueOf(System.nanoTime()));
     }
 
     private void copyAssets(String path, File target) throws IOException {
@@ -206,6 +254,9 @@ public class CaptureService extends Service {
         if (subtitle != null) getSystemService(WindowManager.class).removeView(subtitle);
         subtitle = null;
         if (translator != null) translator.close();
+        if (voice != null) voice.shutdown();
+        voice = null;
+        voiceReady = false;
         if (projection != null) projection.stop();
         if (!status.startsWith("Error")) status = "Band ho gaya";
         super.onDestroy();
